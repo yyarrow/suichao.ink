@@ -1,0 +1,28 @@
+{
+  "name": "suichao-ink",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "随抄帖 · 所爱皆可临 — Modern Chinese hard-pen copybook web app for iPad, Mac, and mobile.",
+  "scripts": {
+    "dev": "next dev -p 3000",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "next typegen && tsc --noEmit",
+    "lint": "next lint"
+  },
+  "dependencies": {
+    "next": "^16.1.6",
+    "qrcode": "^1.5.4",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "ttf2woff2": "^8.0.0",
+    "typescript": "^5.8.2"
+  }
+}

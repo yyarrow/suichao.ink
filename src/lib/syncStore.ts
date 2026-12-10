@@ -1,0 +1,100 @@
+import type { SyncPayload } from "./types";
+
+const SYNC_TTL_SECONDS = 60 * 60 * 24; // 24 hours
+const KEY_PREFIX = "suichao:sync:";
+
+// Local dev in-memory fallback when Upstash Redis env vars are not set
+declare global {
+  var __suichaoSyncMemory: Map<string, { payload: SyncPayload; expiresAt: number }> | undefined;
+}
+
+function getMemoryMap() {
+  if (!globalThis.__suichaoSyncMemory) {
+    globalThis.__suichaoSyncMemory = new Map();
+  }
+  return globalThis.__suichaoSyncMemory;
+}
+
+function getUpstashConfig() {
+  const url = process.env.UPSTASH_REDIS_REST_URL?.replace(/\/$/, "");
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) return null;
+  return { url, token };
+}
+
+async function upstashFetch(path: string, init?: RequestInit) {
+  const cfg = getUpstashConfig();
+  if (!cfg) return null;
+  const res = await fetch(`${cfg.url}${path}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${cfg.token}`,
+      ...(init?.headers || {}),
+    },
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`Upstash error ${res.status}`);
+  }
+  return res.json();
+}
+
+export function isValidSyncCode(code: string): boolean {
+  return /^\d{4}$/.test(code);
+}
+
+export function generateSyncCode(): string {
+  return String(1000 + Math.floor(Math.random() * 9000));
+}
+
+export function getSyncStorageMode(): "upstash" | "memory" {
+  return getUpstashConfig() ? "upstash" : "memory";
+}
+
+export async function saveSyncPayload(payload: SyncPayload): Promise<void> {
+  const key = `${KEY_PREFIX}${payload.code}`;
+  const serialized = JSON.stringify(payload);
+
+  if (getUpstashConfig()) {
+    await upstashFetch(`/pipeline`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify([["SET", key, serialized, "EX", SYNC_TTL_SECONDS]]),
+    });
+    return;
+  }
+
+  const mem = getMemoryMap();
+  const now = Date.now();
+  // Prune expired entries opportunistically
+  for (const [k, v] of mem.entries()) {
+    if (v.expiresAt <= now) mem.delete(k);
+  }
+  mem.set(key, { payload, expiresAt: now + SYNC_TTL_SECONDS * 1000 });
+}
+
+export async function loadSyncPayload(code: string): Promise<SyncPayload | null> {
+  if (!isValidSyncCode(code)) return null;
+  const key = `${KEY_PREFIX}${code}`;
+
+  if (getUpstashConfig()) {
+    const data = await upstashFetch(`/get/${encodeURIComponent(key)}`);
+    const raw = data?.result;
+    if (!raw || typeof raw !== "string") return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return typeof parsed === "string" ? (JSON.parse(parsed) as SyncPayload) : (parsed as SyncPayload);
+    } catch {
+      return null;
+    }
+  }
+
+  const mem = getMemoryMap();
+  const entry = mem.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    mem.delete(key);
+    return null;
+  }
+  return entry.payload;
+}
