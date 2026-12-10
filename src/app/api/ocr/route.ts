@@ -108,7 +108,13 @@ export async function POST(req: Request) {
     }
 
     const apiKey = process.env.OPENROUTER_API_KEY;
-    const model = process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash";
+    const primaryModel = process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash-lite";
+    const fallbackModels = [
+      primaryModel,
+      "google/gemini-2.5-flash-lite",
+      "google/gemini-3.5-flash-lite",
+      "google/gemini-3.1-flash-lite",
+    ].filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
     const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || "https://suichao.warmbeing.com";
 
     // Graceful demo fallback when OPENROUTER_API_KEY is not yet configured
@@ -156,7 +162,8 @@ export async function POST(req: Request) {
           "X-Title": "Suichao Copybook",
         },
         body: JSON.stringify({
-          model,
+          model: primaryModel,
+          models: fallbackModels,
           temperature: 0,
           max_tokens: 1400,
           messages: [
@@ -177,10 +184,11 @@ export async function POST(req: Request) {
     }
 
     if (!upstream.ok) {
-      console.error("[/api/ocr] OpenRouter HTTP error:", upstream.status);
+      const errSnippet = await upstream.text().catch(() => "");
+      console.error("[/api/ocr] OpenRouter HTTP error:", upstream.status, errSnippet.slice(0, 240));
       return NextResponse.json(
         { error: `识字服务暂时繁忙（${upstream.status}），请稍后重试` },
-        { status: 502 }
+        { status: 503 }
       );
     }
 

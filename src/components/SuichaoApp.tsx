@@ -919,9 +919,22 @@ export default function SuichaoApp() {
           signal: abort.signal,
         });
 
-        const data = (await res.json()) as OcrApiResponse & { error?: string };
-        if (!res.ok) {
-          throw new Error(data.error || "识字失败");
+        const rawResp = await res.text();
+        let data: (OcrApiResponse & { error?: string }) | null = null;
+        try {
+          data = JSON.parse(rawResp) as OcrApiResponse & { error?: string };
+        } catch {
+          if (res.status === 413) {
+            throw new Error("图片体积过大，请换一张小一点的照片");
+          }
+          if (res.status === 403) {
+            throw new Error("请求被安全校验拦截，请刷新页面后重试");
+          }
+          throw new Error(`识字请求返回异常（HTTP ${res.status}），请刷新重试`);
+        }
+
+        if (!res.ok || !data) {
+          throw new Error(data?.error || `识字失败（HTTP ${res.status}）`);
         }
 
         const baseName = uploadedFile.name.replace(/\.[^.]+$/, "");
