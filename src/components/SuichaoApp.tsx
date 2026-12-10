@@ -904,12 +904,13 @@ export default function SuichaoApp() {
       setScanStatus("正在识图提取文字…");
 
       try {
-        const { dataUrl } = await compressImageForOcr(uploadedFile);
+        const { dataUrl, bytes } = await compressImageForOcr(uploadedFile);
         if (abort.signal.aborted) {
           URL.revokeObjectURL(previewUrl);
           return;
         }
-        setScanStatus("AI 正在识别并清洗段落…");
+        const kb = Math.max(1, Math.round(bytes / 1024));
+        setScanStatus(`已去影压至 ${kb} KB · AI 识字中…`);
 
         const res = await fetch("/api/ocr", {
           method: "POST",
