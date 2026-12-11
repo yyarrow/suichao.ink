@@ -1200,11 +1200,40 @@ export default function SuichaoApp() {
     setSyncModalOpen(true);
   }, []);
 
+  const copyTextReliable = useCallback(async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fall through to execCommand fallback
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const handleGenerateShareLink = useCallback(async () => {
     setSyncBusy(true);
     setSyncStatusHint("");
-    try {
-      const targetDoc = view === "desk" ? activeDoc : previewDoc;
+    const targetDoc = view === "desk" ? activeDoc : previewDoc;
+
+    // Start the fetch immediately so Safari/iOS ClipboardItem can bind to the click gesture
+    const urlPromise = (async () => {
       const res = await fetch("/api/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1222,16 +1251,38 @@ export default function SuichaoApp() {
       });
       const data = (await res.json()) as { code?: string; error?: string };
       if (!res.ok || !data.code) throw new Error(data.error || "生成分享链接失败");
-      setGeneratedShareCode(data.code);
-      const url = `${window.location.origin}/?s=${data.code}`;
-      navigator.clipboard?.writeText(url).catch(() => {});
-      showToast("分享链接已生成并复制（7天有效）");
+      return { code: data.code, url: `${window.location.origin}/?s=${data.code}` };
+    })();
+
+    let clipboardPromise: Promise<boolean> | null = null;
+    if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+      try {
+        const item = new ClipboardItem({
+          "text/plain": urlPromise.then(({ url }) => new Blob([url], { type: "text/plain" })),
+        });
+        clipboardPromise = navigator.clipboard
+          .write([item])
+          .then(() => true)
+          .catch(() => false);
+      } catch {
+        clipboardPromise = null;
+      }
+    }
+
+    try {
+      const { code, url } = await urlPromise;
+      setGeneratedShareCode(code);
+      let copied = clipboardPromise ? await clipboardPromise : false;
+      if (!copied) {
+        copied = await copyTextReliable(url);
+      }
+      showToast(copied ? "已生成并复制链接（7天有效）" : "链接已生成，请点击复制（7天有效）");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "生成分享链接失败");
     } finally {
       setSyncBusy(false);
     }
-  }, [view, activeDoc, previewDoc, shareNoteInput, grid, cols, font, indent, showToast]);
+  }, [view, activeDoc, previewDoc, shareNoteInput, grid, cols, font, indent, copyTextReliable, showToast]);
 
   const handlePushCurrentToSync = useCallback(async () => {
     setSyncBusy(true);
@@ -2705,7 +2756,7 @@ export default function SuichaoApp() {
                   className={`share-tab${shareTab === "link" ? " is-active" : ""}`}
                   onClick={() => setShareTab("link")}
                 >
-                  分享链接 · 布置作业
+                  链接分享
                 </button>
                 <button
                   type="button"
@@ -2747,9 +2798,9 @@ export default function SuichaoApp() {
                           <button
                             className="plain-link"
                             type="button"
-                            onClick={() => {
-                              navigator.clipboard?.writeText(shareUrl).catch(() => {});
-                              showToast("已复制分享链接");
+                            onClick={async () => {
+                              const ok = await copyTextReliable(shareUrl);
+                              showToast(ok ? "已复制分享链接" : "复制失败，请手动选中链接");
                             }}
                           >
                             复制链接
@@ -2757,11 +2808,11 @@ export default function SuichaoApp() {
                           <button
                             className="plain-link"
                             type="button"
-                            onClick={() => {
+                            onClick={async () => {
                               const noteLine = shareNoteInput.trim() ? `\n要求：${shareNoteInput.trim()}` : "";
                               const msg = `【随抄帖】《${currentTargetDoc.title}》${noteLine}\n点开即临摹：${shareUrl}`;
-                              navigator.clipboard?.writeText(msg).catch(() => {});
-                              showToast("已复制微信分享文案");
+                              const ok = await copyTextReliable(msg);
+                              showToast(ok ? "已复制微信分享文案" : "复制失败，请重试");
                             }}
                           >
                             复制微信文案
@@ -2791,7 +2842,7 @@ export default function SuichaoApp() {
                       disabled={syncBusy}
                       onClick={() => void handleGenerateShareLink()}
                     >
-                      {syncBusy ? "生成中…" : generatedShareCode ? "重新生成 →" : "生成分享链接 →"}
+                      {syncBusy ? "生成中…" : generatedShareCode ? "重新生成并复制 →" : "生成并复制链接 →"}
                     </button>
                   </div>
                 </div>
@@ -2857,10 +2908,10 @@ export default function SuichaoApp() {
                       <button
                         className="plain-link"
                         type="button"
-                        onClick={() => {
+                        onClick={async () => {
                           const url = `${window.location.origin}/?sync=${deskSyncCode}`;
-                          navigator.clipboard?.writeText(url).catch(() => {});
-                          showToast(`已复制传屏链接（${deskSyncCode}）`);
+                          const ok = await copyTextReliable(url);
+                          showToast(ok ? `已复制传屏链接（${deskSyncCode}）` : "复制失败，请重试");
                         }}
                       >
                         复制链接
