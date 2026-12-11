@@ -20,14 +20,25 @@ export interface CopybookDoc {
 
 export interface SyncPayload {
   code: string;
+  mode?: "sync" | "share";
   title: string;
   content: string;
   category: string;
+  note?: string;
   grid?: GridKey;
   cols?: number;
   font?: BuiltinFontKey;
   indent?: boolean;
   createdAt: number;
+}
+
+export interface FetchUrlResponse {
+  title: string;
+  text: string;
+  sourceHost: string;
+  recommendedGrid: GridKey;
+  recommendedCols: number;
+  recommendedFont: BuiltinFontKey;
 }
 
 export interface OcrApiResponse {

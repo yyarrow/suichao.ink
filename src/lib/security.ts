@@ -1,4 +1,6 @@
 import crypto from "crypto";
+import dns from "dns/promises";
+import net from "net";
 
 interface MemoryBucket {
   count: number;
@@ -242,4 +244,100 @@ export async function setCachedOcrResult(hash: string, value: unknown, ttlSecond
 
 export function getUtcDayStamp(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+function isPrivateIPv4(ip: string): boolean {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // Link-local & AWS/Cloud metadata 169.254.169.254
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+function isPrivateIPv6(ip: string): boolean {
+  const lower = ip.toLowerCase();
+  if (lower === "::" || lower === "::1") return true;
+  if (lower.startsWith("::ffff:")) {
+    const mapped = lower.slice(7);
+    if (net.isIPv4(mapped)) return isPrivateIPv4(mapped);
+  }
+  const firstHex = parseInt(lower.split(":")[0] || "0", 16);
+  if (Number.isNaN(firstHex)) return true;
+  // fc00::/7 (unique local), fe80::/10 (link-local), ff00::/8 (multicast)
+  if ((firstHex & 0xfe00) === 0xfc00) return true;
+  if ((firstHex & 0xffc0) === 0xfe80) return true;
+  if ((firstHex & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+function isBlockedIp(ip: string): boolean {
+  const v = net.isIP(ip);
+  if (v === 4) return isPrivateIPv4(ip);
+  if (v === 6) return isPrivateIPv6(ip);
+  return true;
+}
+
+/**
+ * Strict SSRF guard: allows only public http(s) hosts whose resolved IPs are all public.
+ */
+export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error("请输入有效的网页链接（以 http:// 或 https:// 开头）");
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("仅支持 http / https 网页链接");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("不支持带账号密码的链接");
+  }
+
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !hostname ||
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    hostname.endsWith(".local") ||
+    hostname.endsWith(".internal")
+  ) {
+    throw new Error("不允许访问本地或内网地址");
+  }
+
+  if (net.isIP(hostname)) {
+    if (isBlockedIp(hostname)) {
+      throw new Error("不允许访问内网或保留 IP 地址");
+    }
+    return parsed;
+  }
+
+  let records: Array<{ address: string }>;
+  try {
+    records = await dns.lookup(hostname, { all: true });
+  } catch {
+    throw new Error("无法解析该网址域名，请检查链接是否正确");
+  }
+
+  if (!records.length || records.some((r) => isBlockedIp(r.address))) {
+    throw new Error("该网址指向受限或内网地址，已拦截");
+  }
+
+  return parsed;
+}
+
+export async function getCachedJson<T>(cacheKey: string): Promise<T | null> {
+  return getCachedOcrResult<T>(cacheKey);
+}
+
+export async function setCachedJson(cacheKey: string, value: unknown, ttlSeconds: number): Promise<void> {
+  return setCachedOcrResult(cacheKey, value, ttlSeconds);
 }

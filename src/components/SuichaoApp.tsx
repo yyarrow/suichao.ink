@@ -14,6 +14,13 @@ import {
   PUNCT_REGEX,
   THEME_CONFIG,
 } from "@/lib/constants";
+import {
+  detectFileKind,
+  extractSingleUrl,
+  parseLocalDocumentFile,
+  renderPdfPageToImageFile,
+  type ScannedPdfDocument,
+} from "@/lib/docParser";
 import { compressImageForOcr } from "@/lib/imageCompress";
 import { createPageCurlController, type PageCurlController } from "@/lib/pageCurl";
 import { mountRainRipples } from "@/lib/rainRipples";
@@ -27,6 +34,7 @@ import {
 import type {
   BuiltinFontKey,
   CopybookDoc,
+  FetchUrlResponse,
   FontKey,
   GridKey,
   GridStrength,
@@ -37,7 +45,8 @@ import type {
 } from "@/lib/types";
 
 type MenuId = "doc" | "theme" | "font" | "grid" | "cols" | "rows" | "more" | null;
-type InputModalMode = "paste" | "scanning" | "result" | null;
+type InputModalMode = "paste" | "scanning" | "result" | "scanned-pdf" | null;
+type ShareTab = "link" | "sync";
 
 interface CharSlot {
   index: number;
@@ -144,19 +153,27 @@ export default function SuichaoApp() {
   const [inspectCompareFont, setInspectCompareFont] = useState<BuiltinFontKey>("kaishu");
   const [isWashingCanvas, setIsWashingCanvas] = useState<boolean>(false);
 
-  // Input / OCR form states
+  // Input / OCR / PDF / URL states
   const [pasteTitle, setPasteTitle] = useState<string>("");
   const [pasteText, setPasteText] = useState<string>("");
+  const [fetchingUrl, setFetchingUrl] = useState<boolean>(false);
   const [scanHeader, setScanHeader] = useState<string>("原件 · 正在纠偏");
   const [scanLines, setScanLines] = useState<string[]>([]);
   const [scanStatus, setScanStatus] = useState<string>("正在去除阴影并提取文字…");
   const [pendingOcr, setPendingOcr] = useState<PendingOcrState | null>(null);
+  const [pendingScannedPdf, setPendingScannedPdf] = useState<ScannedPdfDocument | null>(null);
+  const [scannedPdfPage, setScannedPdfPage] = useState<number>(1);
   const [ocrTitle, setOcrTitle] = useState<string>("");
   const [ocrText, setOcrText] = useState<string>("");
   const [ocrCleanNoise, setOcrCleanNoise] = useState<boolean>(true);
   const [ocrIndent, setOcrIndent] = useState<boolean>(true);
 
-  // Sync modal states
+  // Share & Sync modal states
+  const [shareTab, setShareTab] = useState<ShareTab>("link");
+  const [shareNoteInput, setShareNoteInput] = useState<string>("");
+  const [generatedShareCode, setGeneratedShareCode] = useState<string | null>(null);
+  const [shareQrSvg, setShareQrSvg] = useState<string>("");
+  const [activeSharedNote, setActiveSharedNote] = useState<string | null>(null);
   const [deskSyncCode, setDeskSyncCode] = useState<string>("7392");
   const [syncQrSvg, setSyncQrSvg] = useState<string>("");
   const [pullCodeInput, setPullCodeInput] = useState<string>("");
@@ -311,20 +328,33 @@ export default function SuichaoApp() {
       setTimeout(warm, 1600);
     }
 
-    // Auto-pull if user scanned QR link /?sync=XXXX
+    // Auto-pull if opened via shared link /?s=xxxxxx or sync QR /?sync=xxxx
     const params = new URLSearchParams(window.location.search);
-    const syncParam = params.get("sync");
-    if (syncParam && /^\d{4}$/.test(syncParam)) {
+    const shareParam = params.get("s")?.trim().toLowerCase();
+    const syncParam = params.get("sync")?.trim();
+    const lookupCode =
+      shareParam && /^[a-z0-9]{6,10}$/.test(shareParam)
+        ? shareParam
+        : syncParam && /^\d{4}$/.test(syncParam)
+          ? syncParam
+          : null;
+
+    if (lookupCode) {
       void (async () => {
         try {
-          const res = await fetch(`/api/sync/${syncParam}`, { cache: "no-store" });
-          if (!res.ok) return;
+          const res = await fetch(`/api/sync/${lookupCode}`, { cache: "no-store" });
+          if (!res.ok) {
+            const errData = (await res.json().catch(() => ({}))) as { error?: string };
+            showToast(errData.error || "分享链接已失效或不存在");
+            return;
+          }
           const payload = (await res.json()) as SyncPayload;
           const imported: CopybookDoc = {
-            id: `sync-${Date.now()}`,
-            category: payload.category || "传屏",
+            id: `shared-${Date.now()}`,
+            category: payload.category || (payload.mode === "share" ? "分享" : "传屏"),
             title: payload.title,
             content: payload.content,
+            specimenText: payload.content.replace(/\s+/g, "").slice(0, 8),
             recommendedGrid: payload.grid || "mi",
             recommendedCols: payload.cols || 12,
             recommendedFont: payload.font || "kaishu",
@@ -340,10 +370,15 @@ export default function SuichaoApp() {
             syncDomFont(imported.recommendedFont, null);
           }
           setIndent(payload.indent !== undefined ? payload.indent : true);
+          setActiveSharedNote(payload.note || null);
           setCurrentPage(0);
           setView("desk");
           window.history.replaceState({}, "", window.location.pathname);
-          showToast(`已从传屏码 ${syncParam} 展开「${imported.title}」`);
+          showToast(
+            payload.mode === "share"
+              ? `已展开分享字帖「${imported.title}」`
+              : `已从传屏码 ${lookupCode} 展开「${imported.title}」`
+          );
         } catch {
           // Ignore network errors on initial auto-pull
         }
@@ -442,25 +477,35 @@ export default function SuichaoApp() {
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, []);
 
-  // Generate real QR SVG whenever sync modal opens or sync code changes
+  // Generate real QR SVGs for both Share Link and Cross-Device Sync
   useEffect(() => {
     if (!syncModalOpen) return;
     const origin =
       typeof window !== "undefined"
         ? window.location.origin
         : process.env.NEXT_PUBLIC_SITE_URL || `https://${BRAND.domain}`;
-    const url = `${origin}/?sync=${deskSyncCode}`;
-    QRCode.toString(url, {
+    const syncUrl = `${origin}/?sync=${deskSyncCode}`;
+    QRCode.toString(syncUrl, {
       type: "svg",
       margin: 0,
       color: { dark: "#000000", light: "#00000000" },
     })
-      .then((svg) => {
-        // Tint SVG paths with currentColor so it follows all 5 themes (including dark Songyan!)
-        setSyncQrSvg(svg.replace(/#000000/g, "currentColor"));
-      })
+      .then((svg) => setSyncQrSvg(svg.replace(/#000000/g, "currentColor")))
       .catch(() => setSyncQrSvg(""));
-  }, [syncModalOpen, deskSyncCode]);
+
+    if (generatedShareCode) {
+      const shareUrl = `${origin}/?s=${generatedShareCode}`;
+      QRCode.toString(shareUrl, {
+        type: "svg",
+        margin: 0,
+        color: { dark: "#000000", light: "#00000000" },
+      })
+        .then((svg) => setShareQrSvg(svg.replace(/#000000/g, "currentColor")))
+        .catch(() => setShareQrSvg(""));
+    } else {
+      setShareQrSvg("");
+    }
+  }, [syncModalOpen, deskSyncCode, generatedShareCode]);
 
   // Adaptive full-screen rows-per-page measurement
   const computeAutoRows = useCallback((): number => {
@@ -972,8 +1017,130 @@ export default function SuichaoApp() {
   const closeInputModal = useCallback(() => {
     ocrAbortRef.current?.abort();
     setInputMode(null);
+    setFetchingUrl(false);
+    setPendingScannedPdf(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
   }, []);
+
+  // Unified local file router: Image -> OCR, TXT/MD/DOCX/Text-PDF -> Local $0 Parse, Scanned-PDF -> Page Picker -> OCR
+  const handleUploadedFile = useCallback(
+    async (file: File) => {
+      const kind = detectFileKind(file);
+      if (kind === "image") {
+        await runOcrFlow({ uploadedFile: file });
+        return;
+      }
+
+      if (kind === "unknown") {
+        showToast("支持图片、PDF、Word（.docx）和 TXT / Markdown");
+        return;
+      }
+
+      setOpenMenu(null);
+      setInputMode("scanning");
+      setScanHeader(`${file.name.slice(0, 16)} · 本地解析`);
+      setScanLines(["正在浏览器本地提取正文段落…", "不上传文件、零 AI 费用…"]);
+      setScanStatus("正在解析文档内容…");
+
+      try {
+        const result = await parseLocalDocumentFile(file);
+        if (result.kind === "scanned-pdf") {
+          setPendingScannedPdf(result);
+          setScannedPdfPage(1);
+          setInputMode("scanned-pdf");
+          return;
+        }
+
+        const meta: PendingOcrState = {
+          category: result.category,
+          title: result.title,
+          rawText: result.rawText,
+          cleanText: result.cleanText,
+          recommendedGrid: result.recommendedGrid,
+          recommendedCols: result.recommendedCols,
+          recommendedFont: result.recommendedFont,
+          uploadedUrl: null,
+          notice: result.notice,
+        };
+        setPendingOcr(meta);
+        setOcrTitle(meta.title);
+        setOcrText(meta.cleanText);
+        setOcrCleanNoise(true);
+        setOcrIndent(true);
+        setInputMode("result");
+      } catch (err) {
+        setInputMode(null);
+        showToast(err instanceof Error ? err.message : "文档解析失败");
+      }
+    },
+    [runOcrFlow, showToast]
+  );
+
+  const handleRunScannedPdfPage = useCallback(async () => {
+    if (!pendingScannedPdf) return;
+    const targetPdf = pendingScannedPdf;
+    const pageNum = Math.max(1, Math.min(scannedPdfPage, targetPdf.pageCount));
+    setInputMode("scanning");
+    setScanHeader(`PDF 第 ${pageNum} 页 · 渲染中`);
+    setScanLines(["正在将扫描页渲染为高清灰度稿…", "即将交由视觉模型识字…"]);
+    setScanStatus(`正在渲染第 ${pageNum} / ${targetPdf.pageCount} 页…`);
+    try {
+      const imgFile = await renderPdfPageToImageFile(targetPdf.file, pageNum);
+      setPendingScannedPdf(null);
+      await runOcrFlow({ uploadedFile: imgFile });
+    } catch (err) {
+      setInputMode(null);
+      showToast(err instanceof Error ? err.message : "PDF 页面渲染失败");
+    }
+  }, [pendingScannedPdf, scannedPdfPage, runOcrFlow, showToast]);
+
+  const handleFetchWebUrl = useCallback(
+    async (rawUrl: string) => {
+      setFetchingUrl(true);
+      try {
+        const res = await fetch("/api/fetch-url", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: rawUrl }),
+        });
+        const rawResp = await res.text();
+        let data: (FetchUrlResponse & { error?: string }) | null = null;
+        try {
+          data = JSON.parse(rawResp) as FetchUrlResponse & { error?: string };
+        } catch {
+          throw new Error(`网页提取返回异常（HTTP ${res.status}）`);
+        }
+        if (!res.ok || !data) {
+          throw new Error(data?.error || "网页正文提取失败");
+        }
+
+        const meta: PendingOcrState = {
+          category: "网页",
+          title: pasteTitle.trim() || data.title,
+          rawText: data.text,
+          cleanText: data.text,
+          recommendedGrid: data.recommendedGrid,
+          recommendedCols: data.recommendedCols,
+          recommendedFont: data.recommendedFont,
+          uploadedUrl: null,
+          notice: `已从 ${data.sourceHost} 提取正文（零 AI 费用），可直接校对开抄。`,
+        };
+        setPendingOcr(meta);
+        setOcrTitle(meta.title);
+        setOcrText(meta.cleanText);
+        setOcrCleanNoise(false);
+        setOcrIndent(true);
+        setPasteText("");
+        setPasteTitle("");
+        setInputMode("result");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "网页提取失败");
+      } finally {
+        setFetchingUrl(false);
+      }
+    },
+    [pasteTitle, showToast]
+  );
 
   const createDocAndLaunch = useCallback(
     async (opts: {
@@ -1024,7 +1191,48 @@ export default function SuichaoApp() {
     [grid, cols, font, customFontName, closeInputModal, ensureFontLoaded, showToast, syncDomFont]
   );
 
-  // Real Cross-Device Sync API actions
+  // Real Share Link (7d) & Cross-Device Sync (24h) API actions
+  const openShareModal = useCallback((defaultTab: ShareTab = "link") => {
+    setOpenMenu(null);
+    setShareTab(defaultTab);
+    setGeneratedShareCode(null);
+    setSyncStatusHint("");
+    setSyncModalOpen(true);
+  }, []);
+
+  const handleGenerateShareLink = useCallback(async () => {
+    setSyncBusy(true);
+    setSyncStatusHint("");
+    try {
+      const targetDoc = view === "desk" ? activeDoc : previewDoc;
+      const res = await fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "share",
+          title: targetDoc.title,
+          content: targetDoc.content,
+          category: targetDoc.category,
+          note: shareNoteInput.trim() || undefined,
+          grid,
+          cols,
+          font: font === "custom" ? "kaishu" : font,
+          indent,
+        }),
+      });
+      const data = (await res.json()) as { code?: string; error?: string };
+      if (!res.ok || !data.code) throw new Error(data.error || "生成分享链接失败");
+      setGeneratedShareCode(data.code);
+      const url = `${window.location.origin}/?s=${data.code}`;
+      navigator.clipboard?.writeText(url).catch(() => {});
+      showToast("分享链接已生成并复制（7天有效）");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "生成分享链接失败");
+    } finally {
+      setSyncBusy(false);
+    }
+  }, [view, activeDoc, previewDoc, shareNoteInput, grid, cols, font, indent, showToast]);
+
   const handlePushCurrentToSync = useCallback(async () => {
     setSyncBusy(true);
     setSyncStatusHint("");
@@ -1188,10 +1396,8 @@ export default function SuichaoApp() {
       dragCounter = 0;
       setDropVeilVisible(false);
       const file = e.dataTransfer?.files?.[0];
-      if (file && file.type.startsWith("image/")) {
-        void runOcrFlow({ uploadedFile: file });
-      } else if (file) {
-        showToast("请拖入图片文件（JPG / PNG / HEIC / WebP）");
+      if (file) {
+        void handleUploadedFile(file);
       }
     };
     document.addEventListener("dragenter", onDragEnter);
@@ -1204,7 +1410,7 @@ export default function SuichaoApp() {
       document.removeEventListener("dragleave", onDragLeave);
       document.removeEventListener("drop", onDrop);
     };
-  }, [runOcrFlow, showToast]);
+  }, [handleUploadedFile]);
 
   // Global keyboard shortcuts & click-outside menu close
   useEffect(() => {
@@ -1337,11 +1543,11 @@ export default function SuichaoApp() {
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,.pdf,.docx,.doc,.txt,.md,.markdown"
         hidden
         onChange={(e) => {
           const file = e.target.files?.[0];
-          if (file) void runOcrFlow({ uploadedFile: file });
+          if (file) void handleUploadedFile(file);
         }}
       />
 
@@ -1350,7 +1556,7 @@ export default function SuichaoApp() {
         {dropVeilVisible && (
           <div className="drop-veil" aria-hidden="true">
             <div className="drop-veil-inner">
-              <span>松开识字</span>
+              <span>松开导入文稿</span>
             </div>
           </div>
         )}
@@ -1362,13 +1568,9 @@ export default function SuichaoApp() {
               <button
                 className="rail-link"
                 type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  setSyncStatusHint("");
-                  setSyncModalOpen(true);
-                }}
+                onClick={() => openShareModal("link")}
               >
-                跨端传屏
+                分享字帖
               </button>
               <button
                 className="rail-link"
@@ -1449,8 +1651,8 @@ export default function SuichaoApp() {
                   <span className="entry-mi-glyph font-kaishu">拍</span>
                 </span>
                 <span className="entry-meta">
-                  <span className="entry-title">拍图识字</span>
-                  <span className="entry-sub">选取或拖入文稿</span>
+                  <span className="entry-title">拍图 / 文档</span>
+                  <span className="entry-sub">图片 · PDF · Word · TXT</span>
                 </span>
               </button>
 
@@ -1469,8 +1671,8 @@ export default function SuichaoApp() {
                   <i className="paste-caret" />
                 </span>
                 <span className="entry-meta">
-                  <span className="entry-title">粘贴文稿</span>
-                  <span className="entry-sub">输入文字即刻成帖</span>
+                  <span className="entry-title">粘贴 / 链接</span>
+                  <span className="entry-sub">文字或网页链接即成帖</span>
                 </span>
               </button>
             </div>
@@ -1900,13 +2102,9 @@ export default function SuichaoApp() {
                           <button
                             className="inline-opt"
                             type="button"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              setSyncStatusHint("");
-                              setSyncModalOpen(true);
-                            }}
+                            onClick={() => openShareModal("link")}
                           >
-                            <span>跨端传屏</span>
+                            <span>分享 / 传屏</span>
                           </button>
                         </div>
                       </div>
@@ -1914,6 +2112,20 @@ export default function SuichaoApp() {
                   </div>
                 </div>
               </header>
+
+              {/* 分享作业附言轻提示条（仅对方带附言分享时显现） */}
+              {activeSharedNote && (
+                <div className="shared-note-bar">
+                  <span>附言：{activeSharedNote}</span>
+                  <button
+                    className="plain-link"
+                    type="button"
+                    onClick={() => setActiveSharedNote(null)}
+                  >
+                    收起
+                  </button>
+                </div>
+              )}
 
               {/* 字帖网格主体 */}
               <div className="sheet-body-wrap">
@@ -2051,49 +2263,120 @@ export default function SuichaoApp() {
           }}
         >
           <div className="modal-box input-box">
-            {inputMode === "paste" && (
+            {inputMode === "paste" && (() => {
+              const detectedUrl = extractSingleUrl(pasteText);
+              return (
+                <div>
+                  <div className="sheet-modal-head">
+                    <div className="sheet-modal-title">
+                      <span className="modal-dot" aria-hidden="true" />
+                      <h2>{detectedUrl ? "提取网页正文" : "粘贴文稿 / 链接"}</h2>
+                      <span className="modal-micro">{detectedUrl ? "URL" : "INPUT"}</span>
+                    </div>
+                    <button className="plain-link" type="button" onClick={closeInputModal}>
+                      关闭
+                    </button>
+                  </div>
+                  <div className="sheet-modal-body">
+                    <input
+                      className="hairline-input"
+                      type="text"
+                      placeholder="题名（可空，网页将自动读取标题）"
+                      value={pasteTitle}
+                      onChange={(e) => setPasteTitle(e.target.value)}
+                    />
+                    <textarea
+                      ref={pasteTextareaRef}
+                      className="hairline-textarea"
+                      rows={6}
+                      placeholder="粘贴需要抄写的文字，或直接贴入 https:// 文章链接……"
+                      value={pasteText}
+                      onChange={(e) => setPasteText(e.target.value)}
+                    />
+                  </div>
+                  <div className="sheet-modal-foot">
+                    <span className="tabular-nums muted-text">
+                      {detectedUrl ? "检测到网页链接 · 零 AI 费用抽取正文" : `${countValidChars(pasteText)} 字`}
+                    </span>
+                    {detectedUrl ? (
+                      <button
+                        className="ink-link-btn"
+                        type="button"
+                        disabled={fetchingUrl}
+                        onClick={() => void handleFetchWebUrl(detectedUrl)}
+                      >
+                        {fetchingUrl ? "提取中…" : "提取网页正文 →"}
+                      </button>
+                    ) : (
+                      <button
+                        className="ink-link-btn"
+                        type="button"
+                        onClick={() =>
+                          void createDocAndLaunch({
+                            title: pasteTitle,
+                            content: pasteText,
+                            category: "摘抄",
+                          })
+                        }
+                      >
+                        展卷成帖 →
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {inputMode === "scanned-pdf" && pendingScannedPdf && (
               <div>
                 <div className="sheet-modal-head">
                   <div className="sheet-modal-title">
                     <span className="modal-dot" aria-hidden="true" />
-                    <h2>粘贴文稿</h2>
-                    <span className="modal-micro">INPUT</span>
+                    <h2>扫描版 PDF 选页识字</h2>
+                    <span className="modal-micro">PDF OCR</span>
                   </div>
                   <button className="plain-link" type="button" onClick={closeInputModal}>
                     关闭
                   </button>
                 </div>
                 <div className="sheet-modal-body">
-                  <input
-                    className="hairline-input"
-                    type="text"
-                    placeholder="题名（可空）"
-                    value={pasteTitle}
-                    onChange={(e) => setPasteTitle(e.target.value)}
-                  />
-                  <textarea
-                    ref={pasteTextareaRef}
-                    className="hairline-textarea"
-                    rows={6}
-                    placeholder="粘贴需要抄写的教案、范文或诗句……"
-                    value={pasteText}
-                    onChange={(e) => setPasteText(e.target.value)}
-                  />
+                  <p className="sync-desc" style={{ margin: 0 }}>
+                    「{pendingScannedPdf.title}」为纯图片扫描版（共 {pendingScannedPdf.pageCount} 页），为节省识字额度每次可任选 1 页识别。
+                  </p>
+                  <div className="pdf-page-picker">
+                    <span className="muted-text" style={{ fontSize: "13px" }}>
+                      识别第
+                    </span>
+                    <input
+                      className="pdf-page-input tabular-nums"
+                      type="number"
+                      min={1}
+                      max={pendingScannedPdf.pageCount}
+                      value={scannedPdfPage}
+                      onChange={(e) => {
+                        const v = Math.max(1, Math.min(pendingScannedPdf.pageCount, Number(e.target.value) || 1));
+                        setScannedPdfPage(v);
+                      }}
+                    />
+                    <span className="muted-text tabular-nums" style={{ fontSize: "13px" }}>
+                      / {pendingScannedPdf.pageCount} 页
+                    </span>
+                  </div>
                 </div>
                 <div className="sheet-modal-foot">
-                  <span className="tabular-nums muted-text">{countValidChars(pasteText)} 字</span>
+                  <button
+                    className="plain-link"
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    换个文件
+                  </button>
                   <button
                     className="ink-link-btn"
                     type="button"
-                    onClick={() =>
-                      void createDocAndLaunch({
-                        title: pasteTitle,
-                        content: pasteText,
-                        category: "摘抄",
-                      })
-                    }
+                    onClick={() => void handleRunScannedPdfPage()}
                   >
-                    展卷成帖 →
+                    识别此页 →
                   </button>
                 </div>
               </div>
@@ -2207,7 +2490,7 @@ export default function SuichaoApp() {
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
                   >
-                    重选图片
+                    重选文件
                   </button>
                   <button
                     className="ink-link-btn"
@@ -2384,117 +2667,227 @@ export default function SuichaoApp() {
         </div>
       )}
 
-      {/* ==================== 弹层 2：跨端传屏（真 4 位传屏码 + 真二维码 + 双向收发） ==================== */}
-      {syncModalOpen && (
-        <div
-          className="modal-mask"
-          role="dialog"
-          aria-modal="true"
-          aria-label="跨端传屏"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setSyncModalOpen(false);
-          }}
-        >
-          <div className="modal-box sync-box">
-            <div className="sheet-modal-head">
-              <div className="sheet-modal-title">
-                <span className="modal-dot" aria-hidden="true" />
-                <h2>跨端传屏</h2>
-                <span className="modal-micro">SYNC</span>
-              </div>
-              <button className="plain-link" type="button" onClick={() => setSyncModalOpen(false)}>
-                关闭
-              </button>
-            </div>
+      {/* ==================== 弹层 2：统一「分享」弹层（发给他人 / 布置作业 + 跨端传屏） ==================== */}
+      {syncModalOpen && (() => {
+        const currentTargetDoc = view === "desk" ? activeDoc : previewDoc;
+        const shareUrl =
+          generatedShareCode && typeof window !== "undefined"
+            ? `${window.location.origin}/?s=${generatedShareCode}`
+            : "";
 
-            <div className="sync-grid">
-              <div className="sync-code-col">
-                <div className="sync-label">本案头传屏码</div>
-                <div className="sync-mi-code tabular-nums" aria-label={`传屏码 ${deskSyncCode}`}>
-                  {syncDigits.map((digit, i) => (
-                    <span className="sync-mi-cell" key={i}>
-                      <GuideSVG gridType="mi" />
-                      <span>{digit}</span>
-                    </span>
-                  ))}
+        return (
+          <div
+            className="modal-mask"
+            role="dialog"
+            aria-modal="true"
+            aria-label="分享字帖"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setSyncModalOpen(false);
+            }}
+          >
+            <div className="modal-box sync-box">
+              <div className="sheet-modal-head" style={{ marginBottom: "14px" }}>
+                <div className="sheet-modal-title">
+                  <span className="modal-dot" aria-hidden="true" />
+                  <h2>分享字帖</h2>
+                  <span className="modal-micro">SHARE</span>
                 </div>
-                <p className="sync-desc">
-                  点击下方推送当前文稿，在 iPad / Mac 扫码或输入四位码即可 24 小时内同步展卷。
-                </p>
-              </div>
-
-              <div
-                className="sync-qr"
-                aria-label="传屏二维码"
-                dangerouslySetInnerHTML={{ __html: syncQrSvg }}
-              />
-            </div>
-
-            <div className="sync-pull-row">
-              <span className="muted-text" style={{ fontSize: "12px" }}>
-                输入对方传屏码
-              </span>
-              <input
-                className="sync-code-input tabular-nums"
-                type="text"
-                inputMode="numeric"
-                maxLength={4}
-                placeholder="0000"
-                value={pullCodeInput}
-                onChange={(e) => setPullCodeInput(e.target.value.replace(/\D/g, "").slice(0, 4))}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void handlePullFromSyncCode();
-                }}
-              />
-              <button
-                className="plain-link"
-                type="button"
-                disabled={syncBusy}
-                onClick={() => void handlePullFromSyncCode()}
-              >
-                拉取展卷 →
-              </button>
-            </div>
-
-            {syncStatusHint && (
-              <p className="sync-notice" style={{ marginTop: "10px" }}>
-                {syncStatusHint}
-              </p>
-            )}
-
-            <div className="sheet-modal-foot">
-              <div style={{ display: "flex", gap: "14px", alignItems: "center" }}>
-                <button
-                  className="plain-link"
-                  type="button"
-                  onClick={() => {
-                    const url = `${window.location.origin}/?sync=${deskSyncCode}`;
-                    navigator.clipboard?.writeText(url).catch(() => {});
-                    showToast(`已复制传屏链接（${deskSyncCode}）`);
-                  }}
-                >
-                  复制链接
-                </button>
-                <button
-                  className="plain-link"
-                  type="button"
-                  onClick={() => void handleDemoPhonePush()}
-                >
-                  示例推屏
+                <button className="plain-link" type="button" onClick={() => setSyncModalOpen(false)}>
+                  关闭
                 </button>
               </div>
-              <button
-                className="ink-link-btn"
-                type="button"
-                disabled={syncBusy}
-                onClick={() => void handlePushCurrentToSync()}
-              >
-                {syncBusy ? "同步中…" : "推送当前文稿 →"}
-              </button>
+
+              <div className="share-tabs" role="tablist" aria-label="分享方式">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={shareTab === "link"}
+                  className={`share-tab${shareTab === "link" ? " is-active" : ""}`}
+                  onClick={() => setShareTab("link")}
+                >
+                  分享链接 · 布置作业
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={shareTab === "sync"}
+                  className={`share-tab${shareTab === "sync" ? " is-active" : ""}`}
+                  onClick={() => setShareTab("sync")}
+                >
+                  跨端传屏
+                </button>
+              </div>
+
+              {shareTab === "link" ? (
+                <div className="sheet-modal-body">
+                  <div className="share-doc-summary">
+                    <span className="share-doc-title">{currentTargetDoc.title}</span>
+                    <span className="share-doc-meta tabular-nums">
+                      {GRID_LABELS[grid]} · {cols}格/行 · {currentFontShortLabel}
+                    </span>
+                  </div>
+
+                  <input
+                    className="hairline-input"
+                    type="text"
+                    maxLength={80}
+                    placeholder="作业附言或练习要求（选填，如：今晚临摹一遍）"
+                    value={shareNoteInput}
+                    onChange={(e) => {
+                      setShareNoteInput(e.target.value);
+                      setGeneratedShareCode(null);
+                    }}
+                  />
+
+                  {generatedShareCode ? (
+                    <div className="share-result-box">
+                      <div>
+                        <div className="share-link-url">{shareUrl}</div>
+                        <div className="share-action-row">
+                          <button
+                            className="plain-link"
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(shareUrl).catch(() => {});
+                              showToast("已复制分享链接");
+                            }}
+                          >
+                            复制链接
+                          </button>
+                          <button
+                            className="plain-link"
+                            type="button"
+                            onClick={() => {
+                              const noteLine = shareNoteInput.trim() ? `\n要求：${shareNoteInput.trim()}` : "";
+                              const msg = `【随抄帖】《${currentTargetDoc.title}》${noteLine}\n点开即临摹：${shareUrl}`;
+                              navigator.clipboard?.writeText(msg).catch(() => {});
+                              showToast("已复制微信分享文案");
+                            }}
+                          >
+                            复制微信文案
+                          </button>
+                        </div>
+                      </div>
+                      <div
+                        className="sync-qr"
+                        style={{ width: "96px", height: "96px" }}
+                        aria-label="分享链接二维码"
+                        dangerouslySetInnerHTML={{ __html: shareQrSvg }}
+                      />
+                    </div>
+                  ) : (
+                    <p className="sync-desc" style={{ margin: 0 }}>
+                      生成专属字帖链接发给学生、家长或朋友，对方打开即还原当前字格与书体（7 天内有效）。
+                    </p>
+                  )}
+
+                  <div className="sheet-modal-foot" style={{ marginTop: "8px" }}>
+                    <span className="muted-text" style={{ fontSize: "12px" }}>
+                      {generatedShareCode ? "7 天有效 · 扫码或点链接即开" : `共 ${countValidChars(currentTargetDoc.content)} 字`}
+                    </span>
+                    <button
+                      className="ink-link-btn"
+                      type="button"
+                      disabled={syncBusy}
+                      onClick={() => void handleGenerateShareLink()}
+                    >
+                      {syncBusy ? "生成中…" : generatedShareCode ? "重新生成 →" : "生成分享链接 →"}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div>
+                  <div className="sync-grid">
+                    <div className="sync-code-col">
+                      <div className="sync-label">本案头传屏码</div>
+                      <div className="sync-mi-code tabular-nums" aria-label={`传屏码 ${deskSyncCode}`}>
+                        {syncDigits.map((digit, i) => (
+                          <span className="sync-mi-cell" key={i}>
+                            <GuideSVG gridType="mi" />
+                            <span>{digit}</span>
+                          </span>
+                        ))}
+                      </div>
+                      <p className="sync-desc">
+                        手机拍图后推送至此码，在 iPad / Mac 扫码或输入四位码即可 24 小时内秒开。
+                      </p>
+                    </div>
+
+                    <div
+                      className="sync-qr"
+                      aria-label="传屏二维码"
+                      dangerouslySetInnerHTML={{ __html: syncQrSvg }}
+                    />
+                  </div>
+
+                  <div className="sync-pull-row">
+                    <span className="muted-text" style={{ fontSize: "12px" }}>
+                      输入对方传屏码
+                    </span>
+                    <input
+                      className="sync-code-input tabular-nums"
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={4}
+                      placeholder="0000"
+                      value={pullCodeInput}
+                      onChange={(e) => setPullCodeInput(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void handlePullFromSyncCode();
+                      }}
+                    />
+                    <button
+                      className="plain-link"
+                      type="button"
+                      disabled={syncBusy}
+                      onClick={() => void handlePullFromSyncCode()}
+                    >
+                      拉取展卷 →
+                    </button>
+                  </div>
+
+                  {syncStatusHint && (
+                    <p className="sync-notice" style={{ marginTop: "10px" }}>
+                      {syncStatusHint}
+                    </p>
+                  )}
+
+                  <div className="sheet-modal-foot">
+                    <div style={{ display: "flex", gap: "14px", alignItems: "center" }}>
+                      <button
+                        className="plain-link"
+                        type="button"
+                        onClick={() => {
+                          const url = `${window.location.origin}/?sync=${deskSyncCode}`;
+                          navigator.clipboard?.writeText(url).catch(() => {});
+                          showToast(`已复制传屏链接（${deskSyncCode}）`);
+                        }}
+                      >
+                        复制链接
+                      </button>
+                      <button
+                        className="plain-link"
+                        type="button"
+                        onClick={() => void handleDemoPhonePush()}
+                      >
+                        示例推屏
+                      </button>
+                    </div>
+                    <button
+                      className="ink-link-btn"
+                      type="button"
+                      disabled={syncBusy}
+                      onClick={() => void handlePushCurrentToSync()}
+                    >
+                      {syncBusy ? "同步中…" : "推送当前文稿 →"}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 主题切换诗意轻韵浮现 */}
       {whisper && (

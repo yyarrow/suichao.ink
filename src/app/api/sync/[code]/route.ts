@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { checkRateLimit, getClientIp, verifySameOrigin } from "@/lib/security";
-import { isValidSyncCode, loadSyncPayload } from "@/lib/syncStore";
+import { isValidLookupId, isValidShareId, loadSyncPayload } from "@/lib/syncStore";
 
 export const runtime = "nodejs";
 
@@ -14,29 +14,35 @@ export async function GET(
       return NextResponse.json({ error: "非法来源请求" }, { status: 403 });
     }
 
-    // Strict lookup rate limit to prevent brute-forcing 4-digit sync codes
+    const { code } = await context.params;
+    const normalized = (code || "").trim().toLowerCase();
+    if (!isValidLookupId(normalized)) {
+      return NextResponse.json({ error: "无效的分享码或链接标识" }, { status: 400 });
+    }
+
     const ip = getClientIp(req);
+    const isShare = isValidShareId(normalized);
+    // Stricter rate limit for 4-digit sync codes to block enumeration; generous for 6-char share links
     const lookupRl = await checkRateLimit({
-      key: `sync:get:${ip}`,
-      limit: 15,
+      key: isShare ? `share:get:${ip}` : `sync:get:${ip}`,
+      limit: isShare ? 40 : 15,
       windowSeconds: 600,
     });
     if (!lookupRl.allowed) {
       return NextResponse.json(
-        { error: "查询次数过多，请稍后再试" },
+        { error: "访问过于频繁，请稍后再试" },
         { status: 429, headers: { "Retry-After": String(lookupRl.retryAfterSeconds) } }
       );
     }
 
-    const { code } = await context.params;
-    if (!isValidSyncCode(code)) {
-      return NextResponse.json({ error: "请输入 4 位数字传屏码" }, { status: 400 });
-    }
-
-    const payload = await loadSyncPayload(code);
+    const payload = await loadSyncPayload(normalized);
     if (!payload) {
       return NextResponse.json(
-        { error: "未找到该传屏码对应的文稿，或已超过 24 小时过期" },
+        {
+          error: isShare
+            ? "该分享字帖链接不存在或已超过 7 天有效期"
+            : "未找到该传屏码对应的文稿，或已超过 24 小时过期",
+        },
         { status: 404 }
       );
     }
@@ -46,6 +52,6 @@ export async function GET(
     });
   } catch (err) {
     console.error("[/api/sync/[code]] GET error:", err);
-    return NextResponse.json({ error: "拉取传屏文稿失败" }, { status: 500 });
+    return NextResponse.json({ error: "获取分享文稿失败" }, { status: 500 });
   }
 }

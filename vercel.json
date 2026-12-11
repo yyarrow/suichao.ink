@@ -6,6 +6,9 @@
     "src/app/api/ocr/route.ts": {
       "maxDuration": 30
     },
+    "src/app/api/fetch-url/route.ts": {
+      "maxDuration": 15
+    },
     "src/app/api/sync/**/*.ts": {
       "maxDuration": 10
     }

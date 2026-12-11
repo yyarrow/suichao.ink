@@ -18,7 +18,7 @@ const MAX_DATA_URL_LENGTH = 1_800_000;
 const ALLOWED_MIME_PREFIXES = ["data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,"];
 
 const OCR_SYSTEM_PROMPT = `你是「随抄帖」中文文稿识字引擎。只输出合法 JSON（禁止代码块与多余文字）：
-{"title":"<=14字标题","rawText":"原图逐段识别全文","text":"去页码页眉噪点后的干净正文，自然段以\\n分隔","recommendedGrid":"mi|tian|hui|shenlun","recommendedCols":12,"recommendedFont":"kaishu|xingkai|maoken"}`;
+{"title":"<=14字标题","rawText":"原图逐行识别全文","text":"去页码页眉噪点后的干净正文；同一自然段内的纸面自动折行请合并成同一行，仅在真正分段处用\\n分隔","recommendedGrid":"mi|tian|hui|shenlun","recommendedCols":12,"recommendedFont":"kaishu|xingkai|maoken"}`;
 
 function sanitizeGrid(val: unknown): GridKey {
   if (val === "mi" || val === "tian" || val === "hui" || val === "shenlun") return val;

@@ -1,9 +1,11 @@
+import crypto from "crypto";
 import type { SyncPayload } from "./types";
 
-const SYNC_TTL_SECONDS = 60 * 60 * 24; // 24 hours
-const KEY_PREFIX = "suichao:sync:";
+const SYNC_TTL_SECONDS = 60 * 60 * 24; // 24 hours for 4-digit cross-device sync
+const SHARE_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days for shareable homework/assignment links
+const SYNC_KEY_PREFIX = "suichao:sync:";
+const SHARE_KEY_PREFIX = "suichao:share:";
 
-// Local dev in-memory fallback when Upstash Redis env vars are not set
 declare global {
   var __suichaoSyncMemory: Map<string, { payload: SyncPayload; expiresAt: number }> | undefined;
 }
@@ -50,39 +52,65 @@ export function isValidSyncCode(code: string): boolean {
   return /^\d{4}$/.test(code);
 }
 
+export function isValidShareId(code: string): boolean {
+  return /^[a-z0-9]{6,10}$/.test(code);
+}
+
+export function isValidLookupId(code: string): boolean {
+  return isValidSyncCode(code) || isValidShareId(code);
+}
+
 export function generateSyncCode(): string {
   return String(1000 + Math.floor(Math.random() * 9000));
+}
+
+const SHARE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"; // unambiguous lowercase chars
+export function generateShareId(len = 6): string {
+  const bytes = crypto.randomBytes(len);
+  let out = "";
+  for (let i = 0; i < len; i++) {
+    out += SHARE_ALPHABET[bytes[i] % SHARE_ALPHABET.length];
+  }
+  return out;
 }
 
 export function getSyncStorageMode(): "upstash" | "memory" {
   return getUpstashConfig() ? "upstash" : "memory";
 }
 
-export async function saveSyncPayload(payload: SyncPayload): Promise<void> {
-  const key = `${KEY_PREFIX}${payload.code}`;
+function resolveKeyAndTtl(code: string, mode?: "sync" | "share") {
+  const isShare = mode === "share" || isValidShareId(code);
+  return {
+    key: `${isShare ? SHARE_KEY_PREFIX : SYNC_KEY_PREFIX}${code}`,
+    ttl: isShare ? SHARE_TTL_SECONDS : SYNC_TTL_SECONDS,
+  };
+}
+
+export async function saveSyncPayload(payload: SyncPayload): Promise<{ ttlSeconds: number }> {
+  const { key, ttl } = resolveKeyAndTtl(payload.code, payload.mode);
   const serialized = JSON.stringify(payload);
 
   if (getUpstashConfig()) {
     await upstashFetch(`/pipeline`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify([["SET", key, serialized, "EX", SYNC_TTL_SECONDS]]),
+      body: JSON.stringify([["SET", key, serialized, "EX", ttl]]),
     });
-    return;
+    return { ttlSeconds: ttl };
   }
 
   const mem = getMemoryMap();
   const now = Date.now();
-  // Prune expired entries opportunistically
   for (const [k, v] of mem.entries()) {
     if (v.expiresAt <= now) mem.delete(k);
   }
-  mem.set(key, { payload, expiresAt: now + SYNC_TTL_SECONDS * 1000 });
+  mem.set(key, { payload, expiresAt: now + ttl * 1000 });
+  return { ttlSeconds: ttl };
 }
 
 export async function loadSyncPayload(code: string): Promise<SyncPayload | null> {
-  if (!isValidSyncCode(code)) return null;
-  const key = `${KEY_PREFIX}${code}`;
+  if (!isValidLookupId(code)) return null;
+  const { key } = resolveKeyAndTtl(code);
 
   if (getUpstashConfig()) {
     const data = await upstashFetch(`/get/${encodeURIComponent(key)}`);

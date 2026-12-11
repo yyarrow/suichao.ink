@@ -2231,6 +2231,126 @@ html[data-theme="songyan"] .modal-box {
   color: var(--ink-muted);
 }
 
+/* 分享弹层极简双栏切换（发给他人 / 跨端传屏） */
+.share-tabs {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+.share-tab {
+  position: relative;
+  padding: 0 2px 10px;
+  font-family: var(--font-serif);
+  font-size: 13.5px;
+  letter-spacing: 0.1em;
+  color: var(--ink-muted);
+  transition-property: color;
+  transition-duration: 140ms;
+}
+.share-tab:hover {
+  color: var(--ink-primary);
+}
+.share-tab.is-active {
+  color: var(--ink-primary);
+  font-weight: 500;
+}
+.share-tab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--accent);
+}
+
+.share-doc-summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  background: var(--paper-surface);
+}
+.share-doc-title {
+  font-family: var(--font-serif);
+  font-size: 14px;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.share-doc-meta {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.share-result-box {
+  display: grid;
+  grid-template-columns: 1fr 96px;
+  gap: 16px;
+  align-items: center;
+  padding-top: 4px;
+}
+.share-link-url {
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  color: var(--accent);
+  word-break: break-all;
+  padding: 8px 10px;
+  border: 1px solid var(--grid-outer);
+  background: var(--paper-bg);
+}
+.share-action-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 10px;
+}
+
+/* 扫描版 PDF 选页条 */
+.pdf-page-picker {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+}
+.pdf-page-input {
+  width: 68px;
+  text-align: center;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--line-strong);
+  padding: 4px;
+  font-family: var(--font-serif);
+  font-size: 16px;
+  color: var(--ink-primary);
+}
+.pdf-page-input:focus {
+  outline: none;
+  border-bottom-color: var(--accent);
+}
+
+/* 作业附言极轻条（仅通过带附言的分享链接打开时显现） */
+.shared-note-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  margin-bottom: 14px;
+  border-left: 2px solid var(--accent);
+  background: var(--accent-tint);
+  font-family: var(--font-serif);
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
 .toast {
   position: fixed;
   top: 64px;
